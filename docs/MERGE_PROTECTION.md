@@ -64,6 +64,16 @@ When CodeRabbit reports an exhausted quota, `review-policy` stays pending and li
 
 Status refresh is asynchronous. If events are delayed or the gate remains pending after a completed review, run **Actions → review-policy → Run workflow** on `main` and supply the PR number. First-time fork contributors may need a maintainer to approve the unprivileged relay run. Both workflows and CodeRabbit's checks permission must be active before testing fork behavior. Do not relax fork token/secret settings. Source-app binding distinguishes GitHub Actions from other apps, not individual workflows: protect the publisher scripts and workflow files, and restrict other status-writing automation as part of the access review.
 
+## CodeRabbit scan passed without approval
+
+A skipped check before CI is expected while the PR has no `review-ready` label. The latest official check on the current commit takes precedence. A green check means the scan succeeded. Both `review-policy` and `Talentim Experience gate` still require CodeRabbit to submit an approving GitHub review. A walkthrough comment or a low risk score cannot supply that approval.
+
+If the scan succeeds before GitHub shows a CodeRabbit review, `review-policy` allows three minutes from scan completion for publication. The check workflow then reads the current PRs, checks and reviews once more. If the review is still missing, the status fails with a link here. A later review event can clear the failure. This retry reads metadata only and uses no CodeRabbit review allowance.
+
+1. Check the PR timeline for an approval from `coderabbitai[bot]` on the latest commit. If it arrived but the status is stale, run **Actions → review-policy → Run workflow** on `main` with the PR number. This refreshes the OpenMind status only.
+2. If approval is missing, inspect the CodeRabbit walkthrough for [approval blockers](https://docs.coderabbit.ai/pr-reviews/automatic-approvals#why-coderabbit-hasnt-approved), including findings, unresolved threads, risk limits and failed pre-merge checks. Address any blockers.
+3. If the same commit still needs a fresh review, a maintainer can request [`@coderabbitai full review`](https://docs.coderabbit.ai/reference/review-commands#full-review) once included reviews are available. A repeated CI run does not request another scan after a successful one. If clean scans repeatedly produce no review, check effective automatic approval settings and report the run ID to CodeRabbit support.
+
 ## Optional cleanup after merge
 
 The [post-merge job](review-policy.md#after-merge) can resolve CodeRabbit threads with only bot participants after a verified merge to `main`. It runs independently of approval and CI. Leave it out of required checks.

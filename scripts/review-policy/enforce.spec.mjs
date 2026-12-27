@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enforceReviewPolicy } from './enforce.mjs';
 import {
   OTHER_SHA,
@@ -22,9 +22,143 @@ function apiFixture() {
   };
 }
 
-function enforce(api, target = { kind: 'pull', number: 1 }) {
-  return enforceReviewPolicy({ api, repository: REPOSITORY, target });
+function enforce(api, target = { kind: 'pull', number: 1 }, wait) {
+  return enforceReviewPolicy({ api, repository: REPOSITORY, target, wait });
 }
+
+describe('CodeRabbit check completion before a GitHub review', () => {
+  const target = { kind: 'commit', sha: SHA };
+
+  function afterScan() {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:50Z'));
+    const api = apiFixture();
+    const checks = [check(), check({ id: 5, conclusion: 'skipped' })];
+    const reviews = [];
+    const comments = [];
+    api.list.mockImplementation(async (path) => {
+      if (path.startsWith('/pulls?')) return [pull()];
+      if (path.startsWith('/commits/')) return checks;
+      if (path === '/pulls/1/reviews') return reviews;
+      if (path === '/issues/1/comments') return comments;
+      throw new Error('Unexpected metadata request.');
+    });
+    const wait = vi.fn(async (ms) => vi.advanceTimersByTime(ms));
+    return { api, wait, checks, reviews, comments };
+  }
+
+  afterEach(() => vi.useRealTimers());
+
+  it('reports the missing review after one grace period and accepts a later approval event', async () => {
+    const { api, wait, reviews } = afterScan();
+    await enforce(api, target, wait);
+    expect(wait).toHaveBeenCalledExactlyOnceWith(160000);
+    expect(api.publish).toHaveBeenNthCalledWith(
+      2,
+      SHA,
+      expect.objectContaining({
+        state: 'pending',
+        description: expect.stringContaining('scan passed'),
+      }),
+    );
+    expect(api.publish).toHaveBeenLastCalledWith(SHA, {
+      state: 'failure',
+      description: expect.stringContaining('No CodeRabbit review'),
+      targetUrl:
+        'https://github.com/example/openmind/blob/main/docs/MERGE_PROTECTION.md#coderabbit-scan-passed-without-approval',
+    });
+    reviews.push(botReview({ submitted_at: '2026-01-01T00:04:00Z' }));
+    await enforce(api);
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({ state: 'success' }),
+    );
+  });
+
+  it('recovers a delayed approval even if the review relay never runs', async () => {
+    const { api, wait, reviews } = afterScan();
+    reviews.push(
+      botReview({ id: 12, commit_id: OTHER_SHA, state: 'CHANGES_REQUESTED' }),
+    );
+    wait.mockImplementationOnce(async () => {
+      reviews.push(botReview({ submitted_at: '2026-01-01T00:02:00Z' }));
+    });
+    await enforce(api, target, wait);
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({ state: 'success' }),
+    );
+  });
+
+  it('accepts an approval submitted during the scan without waiting', async () => {
+    const { api, wait, reviews } = afterScan();
+    reviews.push(botReview());
+    await enforce(api, target, wait);
+    expect(wait).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({ state: 'success' }),
+    );
+  });
+
+  it('reloads the newest scan before accepting an approval', async () => {
+    const { api, wait, checks, reviews } = afterScan();
+    wait.mockImplementationOnce(async () => {
+      reviews.push(botReview());
+      checks.push(check({ id: 11, status: 'in_progress', conclusion: null }));
+    });
+    await enforce(api, target, wait);
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({
+        state: 'pending',
+        description: expect.stringMatching(/Waiting for a completed/),
+      }),
+    );
+  });
+
+  it('does not approve the previous commit if the PR advances during the wait', async () => {
+    const { api, wait, reviews } = afterScan();
+    wait.mockImplementationOnce(async () => {
+      reviews.push(botReview());
+      api.list.mockResolvedValueOnce([pull({ head: { sha: OTHER_SHA } })]);
+    });
+    await enforce(api, target, wait);
+    expect(
+      api.publish.mock.calls.every(
+        ([sha, status]) => sha === SHA && status.state === 'pending',
+      ),
+    ).toBe(true);
+  });
+
+  it('does not retry a submitted request for changes as a missing review', async () => {
+    const { api, wait, reviews } = afterScan();
+    reviews.push(botReview({ state: 'CHANGES_REQUESTED' }));
+    await enforce(api, target, wait);
+    expect(wait).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({
+        state: 'pending',
+        description: 'CodeRabbit must approve the latest commit.',
+      }),
+    );
+  });
+
+  it('preserves quota feedback and does not wait for a rate-limited review', async () => {
+    const { api, wait, comments } = afterScan();
+    comments.push(rateLimitComment());
+    await enforce(api, target, wait);
+    expect(wait).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenLastCalledWith(
+      SHA,
+      expect.objectContaining({
+        state: 'pending',
+        description: expect.stringMatching(/review limit reached/),
+      }),
+    );
+  });
+});
 
 describe('review policy publication', () => {
   it('publishes pending before discovering open PRs, then a verified success on HEAD', async () => {
@@ -173,7 +307,8 @@ describe('review policy publication', () => {
     const api = apiFixture();
     api.list.mockImplementation(async (path) => {
       if (path.startsWith('/pulls?')) return [pull(), pull({ number: 2 })];
-      if (path.startsWith('/commits/')) return [check()];
+      if (path.startsWith('/commits/'))
+        return [check({ completed_at: new Date().toISOString() })];
       if (path === '/pulls/2/reviews') return [];
       return [botReview()];
     });
