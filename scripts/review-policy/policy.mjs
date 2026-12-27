@@ -58,32 +58,39 @@ export function evaluateReviewPolicy({ pullRequest, checkRuns, reviews }) {
       };
   }
 
+  const started = Date.parse(check.started_at);
+  const completed = Date.parse(check.completed_at);
+  if (
+    !Number.isFinite(started) ||
+    !Number.isFinite(completed) ||
+    completed < started
+  )
+    return PENDING_REVIEW;
+
   const botReviews = reviews.filter(isCodeRabbit);
+  const currentReviews = botReviews.filter(
+    (review) =>
+      review.commit_id === sha && Date.parse(review.submitted_at) >= started,
+  );
+  if (currentReviews.length === 0)
+    return {
+      state: 'pending',
+      reason: 'missing-review',
+      completedAt: completed,
+      description:
+        'CodeRabbit scan passed. Waiting for CodeRabbit to submit its GitHub review.',
+    };
+  // A later bot decision on a different commit must still invalidate approval.
   const approval = latest(botReviews);
-  if (!approval || approval.state !== 'APPROVED' || approval.commit_id !== sha)
+  if (!currentReviews.includes(approval) || approval.state !== 'APPROVED')
     return {
       state: 'pending',
       description: 'CodeRabbit must approve the latest commit.',
     };
 
-  const started = Date.parse(check.started_at);
-  const completed = Date.parse(check.completed_at);
-  const approved = Date.parse(approval.submitted_at);
-  if (
-    !Number.isFinite(started) ||
-    !Number.isFinite(completed) ||
-    !Number.isFinite(approved) ||
-    completed < started ||
-    approved < started
-  )
-    return PENDING_REVIEW;
-
   // Resolving findings without a new scan must not clear an earlier request.
-  const rejected = botReviews.some(
-    (review) =>
-      review.commit_id === sha &&
-      ['CHANGES_REQUESTED', 'DISMISSED'].includes(review.state) &&
-      Date.parse(review.submitted_at) >= started,
+  const rejected = currentReviews.some((review) =>
+    ['CHANGES_REQUESTED', 'DISMISSED'].includes(review.state),
   );
   if (rejected)
     return {

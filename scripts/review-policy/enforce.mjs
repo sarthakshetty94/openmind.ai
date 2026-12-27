@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { SHA_PATTERN, TARGET_BRANCH } from './constants.mjs';
 import { evaluateReviewPolicy, latestCodeRabbitCheck } from './policy.mjs';
 import { rateLimitFeedback } from './rate-limit-feedback.mjs';
@@ -11,6 +12,26 @@ const UNAVAILABLE = {
   description:
     'Review policy could not be verified. Re-run the policy workflow.',
 };
+const REVIEW_GRACE_MS = 3 * 60 * 1000;
+
+function reviewFeedback(repository, decision) {
+  if (decision.reason !== 'missing-review') return decision;
+  const elapsed = Math.max(0, Date.now() - decision.completedAt);
+  const targetUrl = `https://github.com/${repository}/blob/${TARGET_BRANCH}/docs/MERGE_PROTECTION.md#coderabbit-scan-passed-without-approval`;
+  if (elapsed < REVIEW_GRACE_MS)
+    return {
+      state: 'pending',
+      description: decision.description,
+      targetUrl,
+      recheckAfterMs: REVIEW_GRACE_MS - elapsed,
+    };
+  return {
+    state: 'failure',
+    description:
+      'Scan passed. No CodeRabbit review found on GitHub for this scan. See Details for recovery.',
+    targetUrl,
+  };
+}
 
 function isTarget(pull, repository) {
   return (
@@ -20,8 +41,23 @@ function isTarget(pull, repository) {
   );
 }
 
-export async function enforceReviewPolicy({ api, repository, target }) {
+export async function enforceReviewPolicy({
+  api,
+  repository,
+  target,
+  wait = delay,
+}) {
   if (!target) return;
+  const recheckAfterMs = await publishPolicy({ api, repository, target });
+  // Only a check completion schedules a second read. Review events can still
+  // publish approval immediately. Never reuse a snapshot across the wait.
+  if (target.kind === 'commit' && recheckAfterMs) {
+    await wait(recheckAfterMs);
+    await publishPolicy({ api, repository, target });
+  }
+}
+
+async function publishPolicy({ api, repository, target }) {
   let requested;
   switch (target.kind) {
     case 'pull':
@@ -60,6 +96,7 @@ export async function enforceReviewPolicy({ api, repository, target }) {
       `/commits/${sha}/check-runs?check_name=CodeRabbit&filter=all`,
       'check_runs',
     );
+    const check = latestCodeRabbitCheck(checkRuns, sha);
     const decisions = [];
     for (const pull of shared) {
       const reviews = await api.list(`/pulls/${pull.number}/reviews`);
@@ -68,7 +105,6 @@ export async function enforceReviewPolicy({ api, repository, target }) {
         checkRuns,
         reviews,
       });
-      const check = latestCodeRabbitCheck(checkRuns, sha);
       if (
         decision.state === 'pending' &&
         !pull.draft &&
@@ -96,7 +132,9 @@ export async function enforceReviewPolicy({ api, repository, target }) {
         return;
       }
     }
-    await api.publish(sha, decision);
+    const { recheckAfterMs, ...status } = reviewFeedback(repository, decision);
+    await api.publish(sha, status);
+    return recheckAfterMs;
   } catch {
     await api.publish(sha, UNAVAILABLE);
     throw new Error('Review policy verification failed.');
