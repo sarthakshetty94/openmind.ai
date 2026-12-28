@@ -1,5 +1,8 @@
 import { appendFileSync, readFileSync } from 'node:fs';
-import { resolveCoderabbitPulls } from './coderabbit-readiness.mjs';
+import {
+  completedCodeRabbitCheck,
+  resolveCoderabbitPulls,
+} from './coderabbit-readiness.mjs';
 import {
   REQUEST_FAILURES,
   requestCoderabbitAfterCi,
@@ -12,15 +15,16 @@ try {
     repository,
     token: process.env['GH_TOKEN'],
   });
+  const event = JSON.parse(
+    readFileSync(process.env['GITHUB_EVENT_PATH'], 'utf8'),
+  );
+  const eventName = process.env['GITHUB_EVENT_NAME'];
   switch (process.argv[2]) {
     case 'resolve': {
-      const event = JSON.parse(
-        readFileSync(process.env['GITHUB_EVENT_PATH'], 'utf8'),
-      );
       const pulls = await resolveCoderabbitPulls({
         api,
         event,
-        eventName: process.env['GITHUB_EVENT_NAME'],
+        eventName,
         repository,
       });
       appendFileSync(
@@ -34,7 +38,9 @@ try {
         api,
         repository,
         number: process.env['PULL_REQUEST'],
-        manual: process.env['GITHUB_EVENT_NAME'] === 'workflow_dispatch',
+        manual: eventName === 'workflow_dispatch',
+        completedCheck:
+          eventName === 'check_run' ? completedCodeRabbitCheck(event) : null,
       });
       if (REQUEST_FAILURES[outcome]) {
         console.error(`::error::${outcome} - ${REQUEST_FAILURES[outcome]}`);

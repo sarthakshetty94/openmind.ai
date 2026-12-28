@@ -1,4 +1,9 @@
-import { SHA_PATTERN, STATUS_CONTEXT, TARGET_BRANCH } from './constants.mjs';
+import {
+  CODERABBIT_APP_ID,
+  SHA_PATTERN,
+  STATUS_CONTEXT,
+  TARGET_BRANCH,
+} from './constants.mjs';
 
 const CI_WORKFLOW_PATHS = new Set([
   '.github/workflows/application.yml',
@@ -8,6 +13,23 @@ const CI_WORKFLOW_PATHS = new Set([
 const REVIEW_CONTEXTS = new Set(['CodeRabbit', STATUS_CONTEXT]);
 const TALENTIM_GATE = 'Talentim Experience gate';
 const TALENTIM_APP_ID = 6044586;
+export const REVIEW_LABEL_NAME = 'review-ready';
+
+export function completedCodeRabbitCheck(event) {
+  const check = event.check_run;
+  if (
+    event.action !== 'completed' ||
+    check?.app?.id !== CODERABBIT_APP_ID ||
+    check.name !== 'CodeRabbit' ||
+    check.status !== 'completed'
+  )
+    return null;
+  return check;
+}
+
+export function hasReviewLabel(pull) {
+  return pull.labels.some((label) => label.name === REVIEW_LABEL_NAME);
+}
 
 export function parsePullNumber(value) {
   const number = Number(value);
@@ -35,6 +57,7 @@ export async function resolveCoderabbitPulls({
     throw new Error('Review request event repository does not match.');
 
   let sha;
+  let cleanupOnly = false;
   switch (eventName) {
     case 'pull_request_target':
       return [parsePullNumber(event.pull_request?.number)];
@@ -49,7 +72,11 @@ export async function resolveCoderabbitPulls({
     }
     case 'check_run': {
       const check = event.check_run;
-      if (check?.app?.id !== TALENTIM_APP_ID || check.name !== TALENTIM_GATE)
+      cleanupOnly = completedCodeRabbitCheck(event) !== null;
+      if (
+        !cleanupOnly &&
+        (check?.app?.id !== TALENTIM_APP_ID || check.name !== TALENTIM_GATE)
+      )
         return [];
       sha = check.head_sha;
       break;
@@ -62,11 +89,11 @@ export async function resolveCoderabbitPulls({
   // GitHub omits workflow_run.pull_requests on runs from forks.
   const pulls = await api.list(`/pulls?state=open&base=${TARGET_BRANCH}`);
   return pulls
-    .filter(
-      (pull) =>
-        isTargetPull(pull, repository) &&
-        (pull.head.sha === sha || pull.merge_commit_sha === sha),
-    )
+    .filter((pull) => {
+      if (!isTargetPull(pull, repository)) return false;
+      if (cleanupOnly) return pull.head.sha === sha && hasReviewLabel(pull);
+      return pull.head.sha === sha || pull.merge_commit_sha === sha;
+    })
     .map((pull) => parsePullNumber(pull.number));
 }
 

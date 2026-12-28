@@ -121,18 +121,59 @@ function fixture({
     statuses,
     wait,
     comments,
-    reconcile: (manual = false) =>
+    completeScan: (conclusion = 'success') => {
+      const scan = runs.get(SHA).at(-1);
+      Object.assign(scan, { status: 'completed', conclusion });
+      return scan;
+    },
+    reconcile: (manual = false, completedCheck) =>
       requestCoderabbitAfterCi({
         api,
         repository: REPOSITORY,
         number: 1,
         manual,
+        completedCheck,
         wait,
       }),
   };
 }
 
 describe('CodeRabbit request targets', () => {
+  it('routes official scan completion only to labeled PRs on the reviewed head', async () => {
+    const api = {
+      list: vi.fn(async () => [
+        pull({ labels: [LABEL] }),
+        pull({ number: 2, labels: [] }),
+        pull({
+          number: 3,
+          labels: [LABEL],
+          head: { sha: OTHER_SHA },
+          merge_commit_sha: SHA,
+        }),
+      ]),
+    };
+    const event = {
+      action: 'completed',
+      repository: { full_name: REPOSITORY },
+      check_run: check(),
+    };
+    const resolve = () =>
+      resolveCoderabbitPulls({
+        api,
+        event,
+        eventName: 'check_run',
+        repository: REPOSITORY,
+      });
+    expect(await resolve()).toEqual([1]);
+    event.check_run.app.id = ACTIONS_APP;
+    expect(await resolve()).toEqual([]);
+    event.check_run = check({ name: 'Another check' });
+    expect(await resolve()).toEqual([]);
+    event.check_run = check();
+    event.action = 'created';
+    expect(await resolve()).toEqual([]);
+  });
+
   it('finds a fork PR by head SHA when a completed workflow has no PR references', async () => {
     const api = {
       list: vi.fn(async () => [
@@ -293,13 +334,17 @@ describe('requesting a CodeRabbit review after CI', () => {
     expect(await reconcile()).toBe('requested');
   });
 
-  it('requests one incremental review after CI on the next head and releases the label before the next push', async () => {
+  it('keeps opt-in through the first scan, then requests one incremental review after the next CI', async () => {
     const reviews = [];
-    const { api, target, runs, reconcile } = fixture({ reviews });
+    const { api, target, runs, reconcile, completeScan } = fixture({ reviews });
+    runs.get(SHA).push(check({ conclusion: 'skipped' }));
     expect(await reconcile()).toBe('requested');
-    expect(target.labels).toEqual([]);
+    expect(target.labels).toEqual([LABEL]);
     reviews.push(botReview({ state: 'CHANGES_REQUESTED' }));
     expect(await reconcile()).toBe('already-requested');
+    expect(target.labels).toEqual([LABEL]);
+    await reconcile(false, completeScan());
+    expect(target.labels).toEqual([]);
     expect(api.addLabel).toHaveBeenCalledTimes(1);
     target.head = { sha: OTHER_SHA };
     expect(await reconcile()).toBe('waiting-for-ci');
@@ -309,7 +354,7 @@ describe('requesting a CodeRabbit review after CI', () => {
       ciRun(TALENTIM_CHECK, TALENTIM_APP, { head_sha: OTHER_SHA }),
     ]);
     expect(await reconcile()).toBe('requested');
-    expect(target.labels).toEqual([]);
+    expect(target.labels).toEqual([LABEL]);
     expect(await reconcile()).toBe('already-requested');
     expect(api.addLabel).toHaveBeenCalledTimes(2);
   });
@@ -393,7 +438,7 @@ describe('requesting a CodeRabbit review after CI', () => {
     });
     expect(await reconcile()).toBe('requested');
     expect(api.addLabel).toHaveBeenCalledTimes(2);
-    expect(target.labels).toEqual([]);
+    expect(target.labels).toEqual([LABEL]);
   });
 
   it.each(['success', 'failure'])(
@@ -576,13 +621,92 @@ describe('requesting a CodeRabbit review after CI', () => {
     expect(api.addLabel).not.toHaveBeenCalled();
   });
 
-  it('cleans a previously recorded label without requesting another review', async () => {
+  it.each(['success', 'failure', 'cancelled', 'skipped', 'neutral'])(
+    'releases the label on %s even without a review and never dispatches from completion',
+    async (conclusion) => {
+      const { api, target, reconcile, completeScan } = fixture();
+      expect(await reconcile()).toBe('requested');
+      expect(target.labels).toEqual([LABEL]);
+      const completed = completeScan(conclusion);
+      await reconcile(false, completed);
+      await reconcile(false, completed);
+      expect(target.labels).toEqual([]);
+      expect(api.removeLabel).toHaveBeenCalledExactlyOnceWith(1, LABEL.name);
+      expect(api.addLabel).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('never treats a skipped completion as a request even when CI is green', async () => {
+    const { api, target, runs, reconcile } = fixture({ labels: [LABEL] });
+    const skipped = check({ conclusion: 'skipped' });
+    runs.get(SHA).push(skipped);
+    await reconcile(false, skipped);
+    expect(target.labels).toEqual([]);
+    expect(api.addLabel).not.toHaveBeenCalled();
+    expect(api.writePullComment).not.toHaveBeenCalled();
+    expect(api.publishStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps an active label across CI reruns, manual dispatch and stale completion events', async () => {
     const { api, target, reconcile } = fixture();
-    expect(await reconcile()).toBe('requested');
-    target.labels = [LABEL];
-    expect(await reconcile()).toBe('already-requested');
+    await reconcile();
+    await reconcile();
+    await reconcile(true);
+    await reconcile(false, check({ conclusion: 'skipped' }));
+    await reconcile(false, check({ head_sha: OTHER_SHA, id: 30 }));
+    expect(target.labels).toEqual([LABEL]);
+    expect(api.removeLabel).not.toHaveBeenCalled();
+    expect(api.addLabel).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes opt-in on a racing push even if a scan has already started on the new head', async () => {
+    const { api, target, runs, reconcile } = fixture();
+    await reconcile();
+    target.head = { sha: OTHER_SHA };
+    runs.set(OTHER_SHA, [
+      check({ head_sha: OTHER_SHA, status: 'in_progress', conclusion: null }),
+    ]);
+    await reconcile();
     expect(target.labels).toEqual([]);
     expect(api.addLabel).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the old opt-in on push and ignores the old completion after fresh CI', async () => {
+    const { api, target, runs, completeScan, reconcile } = fixture();
+    await reconcile();
+    target.head = { sha: OTHER_SHA };
+    expect(await reconcile()).toBe('waiting-for-ci');
+    expect(target.labels).toEqual([]);
+    expect(api.addLabel).toHaveBeenCalledTimes(1);
+
+    runs.set(OTHER_SHA, [
+      ciRun('build', ACTIONS_APP, { head_sha: OTHER_SHA }),
+      ciRun(TALENTIM_CHECK, TALENTIM_APP, { head_sha: OTHER_SHA }),
+    ]);
+    expect(await reconcile()).toBe('requested');
+    await reconcile(false, completeScan());
+    expect(target.labels).toEqual([LABEL]);
+    expect(api.addLabel).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ draft: true }, { state: 'closed' }])(
+    'releases active opt-in when the PR becomes ineligible (%j)',
+    async (change) => {
+      const { api, target, reconcile } = fixture();
+      await reconcile();
+      Object.assign(target, change);
+      await reconcile();
+      expect(target.labels).toEqual([]);
+      expect(api.addLabel).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('cleans up on the next reconciliation when the completion event is missed', async () => {
+    const { target, completeScan, reconcile } = fixture();
+    await reconcile();
+    completeScan();
+    expect(await reconcile()).toBe('already-requested');
+    expect(target.labels).toEqual([]);
   });
 
   it('recovers a completed label write without requesting a duplicate review', async () => {
