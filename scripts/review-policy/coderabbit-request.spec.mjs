@@ -709,15 +709,22 @@ describe('requesting a CodeRabbit review after CI', () => {
     expect(target.labels).toEqual([]);
   });
 
-  it('recovers a completed label write without requesting a duplicate review', async () => {
-    const { api, reconcile } = fixture();
+  it('keeps the label until scan completion when recovering a failed request status write', async () => {
+    const { api, target, reconcile, completeScan } = fixture();
     api.publishStatus.mockImplementationOnce(
       api.publishStatus.getMockImplementation(),
     );
     api.publishStatus.mockRejectedValueOnce(new Error('GitHub unavailable'));
     await expect(reconcile()).rejects.toThrow();
+    expect(target.labels).toEqual([LABEL]);
+
     expect(await reconcile()).toBe('already-requested');
+    expect(target.labels).toEqual([LABEL]);
     expect(api.addLabel).toHaveBeenCalledTimes(1);
+
+    await reconcile(false, completeScan());
+    expect(target.labels).toEqual([]);
+    expect(api.removeLabel).toHaveBeenCalledExactlyOnceWith(1, LABEL.name);
   });
 
   it('recovers a successful label write before a draft transition removes it', async () => {
