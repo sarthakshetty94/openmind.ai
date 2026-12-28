@@ -41,7 +41,7 @@ reviews:
   enable_prompt_for_ai_agents: false
   auto_review:
     enabled: false
-    # Actions briefly applies review-ready after required CI on each head.
+    # Actions keeps review-ready from passing CI through scan completion.
     auto_incremental_review: true
     auto_pause_after_reviewed_commits: 0
     labels: [review-ready]

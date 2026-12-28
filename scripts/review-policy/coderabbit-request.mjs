@@ -1,15 +1,18 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   ciReadyForReview,
+  hasReviewLabel,
   isTargetPull,
   parsePullNumber,
   requiredCiChecks,
+  REVIEW_LABEL_NAME,
 } from './coderabbit-readiness.mjs';
 import { scanOutcome, waitForScan } from './coderabbit-scan.mjs';
 import { SHA_PATTERN, TARGET_BRANCH } from './constants.mjs';
+import { latestCodeRabbitCheck } from './policy.mjs';
 
 const REVIEW_LABEL = {
-  name: 'review-ready',
+  name: REVIEW_LABEL_NAME,
   color: '0e8a16',
   description: 'Required CI passed and CodeRabbit review was requested.',
 };
@@ -38,14 +41,20 @@ function pending(attempt) {
   };
 }
 
-async function recordRequest(api, number, sha, comments) {
+function trackingComment(comments) {
   const comment = comments.findLast(
     (item) =>
       item.user?.login === 'github-actions[bot]' &&
       item.user.type === 'Bot' &&
       REQUEST_COMMENT.test(item.body),
   );
-  if (comment && REQUEST_COMMENT.exec(comment.body)[1] === sha) return;
+  if (!comment) return null;
+  return { id: comment.id, sha: REQUEST_COMMENT.exec(comment.body)[1] };
+}
+
+async function recordRequest(api, number, sha, comments) {
+  const comment = trackingComment(comments);
+  if (comment && comment.sha === sha) return;
   const body = [
     `<!-- coderabbit-request:${sha} -->`,
     `Required CI passed for \`${sha.slice(0, 12)}\`. GitHub Actions is tracking the CodeRabbit review request for this commit.`,
@@ -109,15 +118,43 @@ async function dispatch({ api, number, scan }) {
   if (!(await scan.isCurrent())) return 'head-changed';
   if (latest.outcome === 'queued') return waitForScan(scan);
   if (latest.outcome) return latest.outcome;
+  let keepLabel = false;
   try {
     const labels = await api.addLabel(number, REVIEW_LABEL.name);
     if (!labels.some((label) => label.name === REVIEW_LABEL.name))
       throw new Error('GitHub did not apply the review label.');
     if (!(await scan.isCurrent())) return 'head-changed';
-    return await waitForScan(scan);
+    const outcome = await waitForScan(scan);
+    // Keep the opt-in stable through publication. The official completion
+    // event releases it under the same per-PR concurrency group.
+    if (outcome === 'already-running') {
+      if (!(await scan.isCurrent())) return 'head-changed';
+      keepLabel = true;
+    }
+    return outcome;
   } finally {
-    await api.removeLabel(number, REVIEW_LABEL.name);
+    if (!keepLabel) await api.removeLabel(number, REVIEW_LABEL.name);
   }
+}
+
+async function releaseCompletedScan(api, pull, completedCheck) {
+  const { sha } = pull.head;
+  if (sha !== completedCheck.head_sha || !hasReviewLabel(pull))
+    return 'stale-completion';
+  const runs = await api.list(
+    `/commits/${sha}/check-runs?check_name=CodeRabbit&filter=all`,
+    'check_runs',
+  );
+  // A delayed skip or an older run on the same commit can arrive mid-scan.
+  const latest = latestCodeRabbitCheck(runs, sha);
+  if (
+    !latest ||
+    latest.id !== completedCheck.id ||
+    latest.status !== 'completed'
+  )
+    return 'stale-completion';
+  await api.removeLabel(pull.number, REVIEW_LABEL.name);
+  return 'scan-completed';
 }
 
 export async function requestCoderabbitAfterCi({
@@ -125,12 +162,24 @@ export async function requestCoderabbitAfterCi({
   repository,
   number,
   manual = false,
+  completedCheck,
   wait = delay,
 }) {
   const pullNumber = parsePullNumber(number);
   const path = `/pulls/${pullNumber}`;
   const pull = await api.get(path);
-  if (!isTargetPull(pull, repository)) return 'ineligible';
+  if (!isTargetPull(pull, repository)) {
+    if (
+      pull.state === 'closed' &&
+      pull.base?.repo?.full_name === repository &&
+      pull.base.ref === TARGET_BRANCH &&
+      hasReviewLabel(pull)
+    )
+      await api.removeLabel(pullNumber, REVIEW_LABEL.name);
+    return 'ineligible';
+  }
+  // A check completion can only clean up. It never dispatches another scan.
+  if (completedCheck) return releaseCompletedScan(api, pull, completedCheck);
   const { sha } = pull.head;
   const mergeSha = pull.merge_commit_sha;
   const context = `coderabbit-request/pr-${pullNumber}`;
@@ -152,15 +201,21 @@ export async function requestCoderabbitAfterCi({
     snapshot: () => readSnapshot(api, pull, repository),
   };
 
-  // Serialized per PR. A leftover label alone cannot prove a scan started.
-  if (pull.labels.some((label) => label.name === REVIEW_LABEL.name))
-    await api.removeLabel(pullNumber, REVIEW_LABEL.name);
-
   let snapshot = await scan.snapshot();
   const history = snapshot.head.statuses.filter(
     (status) => status.context === context,
   );
   const previous = history[0]?.state;
+  if (hasReviewLabel(pull)) {
+    const comment = trackingComment(snapshot.comments);
+    const activeRequest =
+      !pull.draft &&
+      (previous === 'pending' || previous === 'success') &&
+      snapshot.outcome === 'already-running' &&
+      comment !== null &&
+      comment.sha === sha;
+    if (!activeRequest) await api.removeLabel(pullNumber, REVIEW_LABEL.name);
+  }
   if (pull.draft && previous !== 'pending') return 'draft';
   if (previous === 'success' && !manual) return 'already-requested';
 
